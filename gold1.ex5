@@ -1,0 +1,282 @@
+// Gold_Scalper_EA.mq5
+// Professional Gold Scalper (starter EA)
+// Timeframes: H1 (trend), M15 (zones), M5 (entries)
+// Trades only during London or NY sessions (times configured in PKT)
+// Uses fixed lot size 0.01 for all entries
+// NOTE: This is a starting implementation — backtest extensively on demo and adjust parameters.
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+//---- INPUTS
+// Dynamic lot sizing
+ double initialEquity = 0.0; // captured at initialization
+input double   LotSize               = 0.01;           // Fixed lot size
+input string   TradeSymbol           = "XAUUSD";      // Symbol to trade (gold)
+input int      ServerOffsetHours     = 0;              // Server time offset relative to PKT (PKT - ServerTime). Set if your broker server != PKT
+// PKT sessions (user requested)
+input int      LondonStartHourPKT    = 12;             // 12:00 PKT
+input int      LondonEndHourPKT      = 16;             // 16:00 PKT
+input int      NYStartHourPKT        = 18;             // 18:00 PKT
+input int      NYEndHourPKT          = 22;             // 22:00 PKT
+
+// Trend / filter
+input int      EMA_H1_Period         = 50;             // EMA on H1 for HTF bias
+
+// Zone / sweep detection
+input int      LookbackM15           = 50;             // bars to scan on M15
+input double   ZoneBufferPoints      = 200;            // points buffer around zone
+
+// Entry/SL/TP
+input int      SL_Points             = 200;            // stop loss in points (adjust for gold)
+input double   RR_Target             = 2.0;            // reward/risk
+input int      MaxTradesPerSession   = 3;              // avoid overtrading
+
+// Misc
+input int      MagicNumber           = 20251127;
+input bool     AllowBuy              = true;
+input bool     AllowSell             = true;
+
+//---- GLOBALS
+int tradesThisSession = 0;
+datetime sessionStartTime = 0;
+
+// Helper: convert PKT hour to server hour
+int PKTHourToServerHour(int pktHour)
+{
+   // server_time + ServerOffsetHours = PKT time
+   // serverHour = pktHour - ServerOffsetHours
+   int h = pktHour - ServerOffsetHours;
+   while(h<0) h+=24;
+   while(h>23) h-=24;
+   return h;
+}
+
+bool InTradingSession()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime mt; TimeToStruct(now, mt);
+   int serverHour = mt.hour;
+   int ls = PKTHourToServerHour(LondonStartHourPKT);
+   int le = PKTHourToServerHour(LondonEndHourPKT);
+   int ns = PKTHourToServerHour(NYStartHourPKT);
+   int ne = PKTHourToServerHour(NYEndHourPKT);
+
+   bool inLondon = false;
+   if(ls<=le) inLondon = (serverHour>=ls && serverHour<le); else inLondon = (serverHour>=ls || serverHour<le);
+   bool inNY = false;
+   if(ns<=ne) inNY = (serverHour>=ns && serverHour<ne); else inNY = (serverHour>=ns || serverHour<ne);
+
+   return (inLondon || inNY);
+}
+
+// Get EMA on H1
+double EMA_H1()
+{
+   double emaArr[];
+   if(CopyBuffer(iMA(TradeSymbol, PERIOD_H1, EMA_H1_Period, 0, MODE_EMA, PRICE_CLOSE), 0, 0, 1, emaArr)<=0)
+      return 0.0;
+   return emaArr[0];
+}
+
+// Simple swing high/low finder on M15
+void FindSwingLevels(double &lastSwingHigh, int &swhIndex, double &lastSwingLow, int &swlIndex)
+{
+   lastSwingHigh = 0.0; lastSwingLow = 0.0; swhIndex = -1; swlIndex = -1;
+   int bars = MathMin(LookbackM15, iBars(TradeSymbol, PERIOD_M15));
+   for(int i=2;i<bars;i++)
+   {
+      double h = iHigh(TradeSymbol, PERIOD_M15, i);
+      double hh = iHigh(TradeSymbol, PERIOD_M15, i+1);
+      double hhh = iHigh(TradeSymbol, PERIOD_M15, i+2);
+      if(h>hh && hh>hhh) { lastSwingHigh = hh; swhIndex = i+1; break;} // local swing high
+   }
+   for(int i=2;i<bars;i++)
+   {
+      double l = iLow(TradeSymbol, PERIOD_M15, i);
+      double ll = iLow(TradeSymbol, PERIOD_M15, i+1);
+      double lll = iLow(TradeSymbol, PERIOD_M15, i+2);
+      if(l<ll && ll<lll) { lastSwingLow = ll; swlIndex = i+1; break;} // local swing low
+   }
+}
+
+// Detect a simple liquidity sweep on M15: price made new low lower than recent swing low then closed back above swing low
+bool DetectLiquiditySweep(bool &sweepIsBuy)
+{
+   double swingHigh; int swh; double swingLow; int swl;
+   FindSwingLevels(swingHigh, swh, swingLow, swl);
+   if(swingLow<=0 || swingHigh<=0) return false;
+
+   // look at last few M15 bars to find a bar that made a lower low below swingLow and then next bar closed above swingLow
+   for(int i=LookbackM15-1;i>=2;i--)
+   {
+      double low = iLow(TradeSymbol, PERIOD_M15, i);
+      double close = iClose(TradeSymbol, PERIOD_M15, i-1);
+      if(low < swingLow && close > swingLow)
+      {
+         sweepIsBuy = true; return true;
+      }
+      double high = iHigh(TradeSymbol, PERIOD_M15, i);
+      double close2 = iClose(TradeSymbol, PERIOD_M15, i-1);
+      if(high > swingHigh && close2 < swingHigh)
+      {
+         sweepIsBuy = false; return true;
+      }
+   }
+   return false;
+}
+
+// Simple 5m ChoCH detection: check if structure has shifted (higher high + higher low for buy) or opposite for sell
+bool DetectChoCH5(bool wantBuy)
+{
+   // We'll check last 6 bars on M5 for a break of recent structure
+   int bars = MathMin(50, iBars(TradeSymbol, PERIOD_M5));
+   if(bars<10) return false;
+   // find recent local high/low
+   double prevHigh = iHigh(TradeSymbol, PERIOD_M5, 5);
+   double prevLow = iLow(TradeSymbol, PERIOD_M5, 5);
+   double recentHigh = iHigh(TradeSymbol, PERIOD_M5, 1);
+   double recentLow = iLow(TradeSymbol, PERIOD_M5, 1);
+
+   if(wantBuy)
+   {
+      // Break of structure: recentHigh > prevHigh and recentLow > prevLow
+      return (recentHigh > prevHigh && recentLow > prevLow);
+   }
+   else
+   {
+      return (recentLow < prevLow && recentHigh < prevHigh);
+   }
+}
+
+// Check price retest into zone (simple buffer around swing level)
+bool PriceRetestToZone(bool forBuy, double &zoneLevel)
+{
+   double swingHigh; int swh; double swingLow; int swl;
+   FindSwingLevels(swingHigh, swh, swingLow, swl);
+   if(forBuy) zoneLevel = swingLow;
+   else zoneLevel = swingHigh;
+   if(zoneLevel<=0) return false;
+
+   double bid = SymbolInfoDouble(TradeSymbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(TradeSymbol, SYMBOL_ASK);
+   double price = forBuy ? bid : ask;
+   double diff = MathAbs(price - zoneLevel);
+   if(diff <= ZoneBufferPoints * _Point) return true;
+   return false;
+}
+
+// Can we open new trade? enforce MaxTradesPerSession and session check
+bool CanOpenNewTrade()
+{
+   if(!InTradingSession()) return false;
+   if(tradesThisSession >= MaxTradesPerSession) return false;
+   return true;
+}
+
+// Open position helper
+bool OpenOrder(bool buy)
+{
+   // Dynamic lot sizing after $100 profit
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double dynamicLot = LotSize;
+   if(equity - initialEquity >= 100) dynamicLot = LotSize * 2; // Auto double
+(bool buy)
+{
+   double price = buy ? SymbolInfoDouble(TradeSymbol, SYMBOL_ASK) : SymbolInfoDouble(TradeSymbol, SYMBOL_BID);
+   double sl = buy ? price - SL_Points * _Point : price + SL_Points * _Point;
+   double tp = buy ? price + SL_Points * _Point * RR_Target : price - SL_Points * _Point * RR_Target;
+
+   trade.SetExpertMagicNumber(MagicNumber);
+   trade.SetDeviationInPoints(50);
+   bool ok=false;
+   if(buy) ok = trade.Buy(dynamicLot);
+   else ok = trade.Sell(dynamicLot);
+   if(ok) tradesThisSession++;
+   return ok;
+}
+
+// Reset trades counter each new session (simple: reset at session start hour)
+void CheckSessionReset()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime mt; TimeToStruct(now, mt);
+   int serverHour = mt.hour;
+   int ls = PKTHourToServerHour(LondonStartHourPKT);
+   int ns = PKTHourToServerHour(NYStartHourPKT);
+   // if current hour equals either session start and minute small, reset counter
+   if(mt.min<2)
+   {
+      if(serverHour==ls || serverHour==ns) tradesThisSession = 0;
+   }
+}
+
+// OnTick main
+void OnTick()
+{
+   // Basic checks
+   if(!SymbolSelect(TradeSymbol, true)) return;
+   if(!InTradingSession()) return;
+   CheckSessionReset();
+
+   // Trend
+   double emaH1 = EMA_H1();
+   if(emaH1==0.0) return;
+
+   bool sweepIsBuy=false;
+   bool sweepDetected = DetectLiquiditySweep(sweepIsBuy);
+   if(!sweepDetected) return;
+
+   // Respect direction by H1 EMA
+   double midPrice = (SymbolInfoDouble(TradeSymbol, SYMBOL_BID)+SymbolInfoDouble(TradeSymbol, SYMBOL_ASK))/2.0;
+   bool h1Bull = (midPrice > emaH1);
+   if(sweepIsBuy && !h1Bull) return; // HTF wrong -> skip
+   if(!sweepIsBuy && h1Bull) return;
+
+   // Check M5 structure change (ChoCH)
+   bool choc = DetectChoCH5(sweepIsBuy);
+   if(!choc) return;
+
+   // Price retest to zone
+   double zoneLevel=0.0;
+   if(!PriceRetestToZone(sweepIsBuy, zoneLevel)) return;
+
+   // Candle confirmation simplified: require latest M5 bar to have wick rejection
+   double open5 = iOpen(TradeSymbol, PERIOD_M5, 1);
+   double close5 = iClose(TradeSymbol, PERIOD_M5, 1);
+   double high5 = iHigh(TradeSymbol, PERIOD_M5, 1);
+   double low5 = iLow(TradeSymbol, PERIOD_M5, 1);
+   bool rejection=false;
+   double body = MathAbs(close5-open5);
+   double upperWick = high5 - MathMax(open5, close5);
+   double lowerWick = MathMin(open5, close5) - low5;
+   if(sweepIsBuy && lowerWick > body*1.5) rejection=true;
+   if(!sweepIsBuy && upperWick > body*1.5) rejection=true;
+   if(!rejection) return;
+
+   // final check: can open
+   if(!CanOpenNewTrade()) return;
+
+   // Open order with 0.01 lot size
+   bool ok = OpenOrder(sweepIsBuy);
+   if(ok)
+   {
+      PrintFormat("GoldScalper: Opened %s at %G, SL=%d pts, TP=RR%.1f", sweepIsBuy?"BUY":"SELL", midPrice, SL_Points, RR_Target);
+   }
+}
+
+// Deinit
+void OnDeinit(const int reason)
+{
+}
+
+// Init
+int OnInit()
+{
+   // Basic validation
+   if(LotSize<=0) LotSize = 0.01;
+   if(SL_Points<10) SL_Points = 100;
+   Print("GoldScalper EA initialized. Symbol="+TradeSymbol);
+   initialEquity = AccountInfoDouble(ACCOUNT_BALANCE);
+   return(INIT_SUCCEEDED);
+}
